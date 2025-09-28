@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Capture Face - Demo</title>
+  <style>
+    body { font-family: Arial, sans-serif; display:flex; flex-direction:column; align-items:center; padding:12px; background:#111; color:#fff; }
+    #wrap { position:relative; width:360px; max-width:95vw; }
+    video, canvas { width:100%; height:auto; border-radius:6px; background:#000; display:block; }
+    canvas { position:absolute; left:0; top:0; pointer-events:none; }
+    .controls { margin-top:8px; display:flex; gap:8px; }
+    button { padding:8px 12px; border-radius:6px; border:0; background:#1db954; color:white; cursor:pointer; }
+    button.secondary { background:#444; }
+    small { display:block; margin-top:10px; color:#ccc; }
+  </style>
+</head>
+<body>
+  <h2>Capture Face - Demo</h2>
+  <div id="wrap">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="controls">
+    <button id="snapBtn">Tirar foto</button>
+    <button id="recordBtn" class="secondary">Gravar 5s</button>
+    <button id="downloadBtn" class="secondary">Baixar último</button>
+  </div>
+  <small id="status">Carregando modelos...</small>
+
+  <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <script>
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const ctx = overlay.getContext('2d');
+    const status = document.getElementById('status');
+    const snapBtn = document.getElementById('snapBtn');
+    const recordBtn = document.getElementById('recordBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+
+    let lastBlob = null;
+    let mediaRecorder = null;
+    let recordedChunks = [];
+
+    async function start() {
+      // pedir permissão e abrir câmera (frontal preferencial)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 720 } },
+          audio: true
+        });
+        video.srcObject = stream;
+
+        // ajustar canvas ao vídeo após metadata carregar
+        video.addEventListener('loadedmetadata', () => {
+          overlay.width = video.videoWidth;
+          overlay.height = video.videoHeight;
+        });
+
+        // carregar modelos da pasta /models (baixe do repo face-api.js)
+        await faceapi.nets.tinyFaceDetector.loadFromUri('/models');
+        // opcional: landmarks para desenho mais preciso
+        await faceapi.nets.faceLandmark68TinyNet.loadFromUri('/models');
+
+        status.textContent = 'Modelos carregados. Iniciando detecção...';
+        runDetectionLoop();
+      } catch (err) {
+        status.textContent = 'Erro acessando câmera: ' + err.message;
+      }
+    }
+
+    async function runDetectionLoop() {
+      const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+      const draw = () => {
+        ctx.clearRect(0,0,overlay.width,overlay.height);
+        if (video.readyState >= 2) {
+          faceapi.detectSingleFace(video, options)
+            .withFaceLandmarks(true)
+            .then(res => {
+              if (res) {
+                // escala e desenho de caixa
+                const box = res.detection.box;
+                ctx.lineWidth = Math.max(2, overlay.width / 300);
+                ctx.strokeStyle = '#00FFCC';
+                ctx.strokeRect(box.x, box.y, box.width, box.height);
+
+                // desenhar contorno de landmark (queixo)
+                const lm = res.landmarks;
+                const jaw = lm.getJawOutline();
+                ctx.beginPath();
+                ctx.strokeStyle = '#00CCFF';
+                for (let i=0;i<jaw.length;i++){
+                  const p = jaw[i];
+                  if (i===0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+                }
+                ctx.stroke();
+              }
+            })
+            .catch(e => console.warn(e));
+        }
+      };
+      // chama a cada 120ms para detectar em tempo real sem travar
+      setInterval(draw, 120);
+      status.textContent = 'Detecção ativa.';
+    }
+
+    // tirar foto: capturar quadro do vídeo + overlay
+    snapBtn.addEventListener('click', () => {
+      const w = overlay.width, h = overlay.height;
+      const temp = document.createElement('canvas');
+      temp.width = w; temp.height = h;
+      const tctx = temp.getContext('2d');
+      // desenha frame do vídeo
+      tctx.drawImage(video, 0, 0, w, h);
+      // desenha overlay (caixas)
+      tctx.drawImage(overlay, 0, 0, w, h);
+      // converter para blob
+      temp.toBlob(async (blob) => {
+        lastBlob = blob;
+        status.textContent = 'Foto capturada.';
+        // enviar automaticamente
+        await uploadFile(blob, 'photo.png');
+      }, 'image/png', 0.95);
+    });
+
+    // gravar 5 segundos
+    recordBtn.addEventListener('click', async () => {
+      if (!video.srcObject) return;
+      const stream = video.srcObject;
+      recordedChunks = [];
+      mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
+      mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) recordedChunks.push(e.data); };
+      mediaRecorder.onstop = async () => {
+        const blob = new Blob(recordedChunks, { type: 'video/webm' });
+        lastBlob = blob;
+        status.textContent = 'Gravação finalizada.';
+        await uploadFile(blob, 'video.webm');
+      };
+      mediaRecorder.start();
+      status.textContent = 'Gravando 5s...';
+      // parar automaticamente após 5s
+      setTimeout(() => { if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop(); }, 5000);
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      if (!lastBlob) { status.textContent = 'Nenhum arquivo para baixar.'; return; }
+      const url = URL.createObjectURL(lastBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = (lastBlob.type.startsWith('image/') ? 'photo.png' : 'video.webm');
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+
+    async function uploadFile(blob, filename) {
+      const fd = new FormData();
+      fd.append('file', blob, filename);
+      try {
+        status.textContent = 'Enviando...';
+        const res = await fetch('/upload', { method: 'POST', body: fd });
+        if (res.ok) {
+          const json = await res.json();
+          status.textContent = 'Enviado: ' + json.path;
+        } else {
+          status.textContent = 'Erro upload: ' + res.statusText;
+        }
+      } catch (err) {
+        status.textContent = 'Erro upload: ' + err.message;
+      }
+    }
+
+    // iniciar tudo
+    start();
+  </script>
+</body>
+</html># This is a basic workflow to help you get started with Actions
+
+name: CI
+
+# Controls when the workflow will run
+on:
+  # Triggers the workflow on push or pull request events but only for the "main" branch
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+jobs:
+  # This workflow contains a single job called "build"
+  build:
+    # The type of runner that the job will run on
+    runs-on: ubuntu-latest
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v4
+
+      # Runs a single command using the runners shell
+      - name: Run a one-line script
+        run: echo Hello, world!
+
+      # Runs a set of commands using the runners shell
+      - name: Run a multi-line script
+        run: |
+          echo Add other actions to build,
+          echo test, and deploy your project.
